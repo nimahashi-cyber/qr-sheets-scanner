@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>QRコード読取</title>
+    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        color: #1f2937;
+        background: #f6f8fb;
+      }
+
+      body {
+        margin: 0;
+        padding: 20px;
+      }
+
+      main {
+        max-width: 720px;
+        margin: 0 auto;
+      }
+
+      h1 {
+        margin: 0 0 16px;
+        font-size: 28px;
+      }
+
+      .panel {
+        background: #fff;
+        border: 1px solid #dbe3ee;
+        border-radius: 8px;
+        padding: 16px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+      }
+
+      #reader {
+        overflow: hidden;
+        border: 1px solid #dbe3ee;
+        border-radius: 8px;
+        background: #111827;
+      }
+
+      .actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 14px;
+      }
+
+      button {
+        min-height: 44px;
+        border: 0;
+        border-radius: 6px;
+        padding: 0 16px;
+        font-size: 16px;
+        font-weight: 700;
+        color: #fff;
+        background: #2563eb;
+        cursor: pointer;
+      }
+
+      button.secondary {
+        color: #1f2937;
+        background: #e5eaf2;
+      }
+
+      button:disabled {
+        opacity: 0.55;
+        cursor: wait;
+      }
+
+      input,
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        margin-top: 14px;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        padding: 10px;
+        font: inherit;
+      }
+
+      textarea {
+        min-height: 96px;
+      }
+
+      .status {
+        min-height: 24px;
+        margin-top: 12px;
+        font-weight: 700;
+      }
+
+      .status.ok {
+        color: #047857;
+      }
+
+      .status.error {
+        color: #b91c1c;
+      }
+
+      @media (max-width: 560px) {
+        body {
+          padding: 12px;
+        }
+
+        h1 {
+          font-size: 22px;
+        }
+
+        button {
+          width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>QRコード読取</h1>
+      <section class="panel">
+        <input id="endpointInput" placeholder="Apps ScriptのウェブアプリURLを貼り付けます">
+        <div id="reader"></div>
+        <div class="actions">
+          <button id="startButton" type="button">カメラを開始</button>
+          <button id="stopButton" class="secondary" type="button" disabled>停止</button>
+        </div>
+        <textarea id="manualText" placeholder="カメラが使えない場合はQRコードの内容を貼り付けます"></textarea>
+        <div class="actions">
+          <button id="sendManualButton" class="secondary" type="button">手入力で記録</button>
+        </div>
+        <input id="imageInput" type="file" accept="image/*" capture="environment">
+        <div id="status" class="status"></div>
+      </section>
+    </main>
+
+    <script>
+      const ENDPOINT_KEY = 'qrSheetsEndpoint';
+      const qrReader = new Html5Qrcode('reader');
+      const endpointInput = document.getElementById('endpointInput');
+      const startButton = document.getElementById('startButton');
+      const stopButton = document.getElementById('stopButton');
+      const sendManualButton = document.getElementById('sendManualButton');
+      const manualText = document.getElementById('manualText');
+      const imageInput = document.getElementById('imageInput');
+      const statusEl = document.getElementById('status');
+
+      let lastText = '';
+      let lastSentAt = 0;
+      let isCameraRunning = false;
+
+      endpointInput.value = localStorage.getItem(ENDPOINT_KEY) || '';
+      endpointInput.addEventListener('change', saveEndpoint);
+      endpointInput.addEventListener('blur', saveEndpoint);
+      startButton.addEventListener('click', startCamera);
+      stopButton.addEventListener('click', stopCamera);
+      sendManualButton.addEventListener('click', () => saveQrText(manualText.value));
+      imageInput.addEventListener('change', scanSelectedImage);
+
+      async function startCamera() {
+        saveEndpoint();
+        if (!getEndpoint()) {
+          setStatus('Apps ScriptのウェブアプリURLを貼り付けてください。', 'error');
+          return;
+        }
+
+        setStatus('カメラを起動しています...', '');
+        startButton.disabled = true;
+
+        try {
+          await startPreferredCamera();
+          isCameraRunning = true;
+          stopButton.disabled = false;
+          setStatus('QRコードをカメラにかざしてください。', '');
+        } catch (error) {
+          startButton.disabled = false;
+          setStatus(cameraErrorMessage(error), 'error');
+        }
+      }
+
+      async function stopCamera() {
+        stopButton.disabled = true;
+        try {
+          await qrReader.stop();
+          isCameraRunning = false;
+          setStatus('カメラを停止しました。', '');
+        } catch (error) {
+          setStatus(`停止時にエラーが発生しました: ${error}`, 'error');
+        } finally {
+          startButton.disabled = false;
+        }
+      }
+
+      async function startPreferredCamera() {
+        const config = { fps: 8, qrbox: { width: 260, height: 260 } };
+        try {
+          await qrReader.start(
+            { facingMode: 'environment' },
+            config,
+            (decodedText) => saveQrText(decodedText),
+          );
+          return;
+        } catch (error) {
+          const cameras = await Html5Qrcode.getCameras();
+          if (!cameras.length) {
+            throw error;
+          }
+          await qrReader.start(
+            cameras[0].id,
+            config,
+            (decodedText) => saveQrText(decodedText),
+          );
+        }
+      }
+
+      function saveQrText(text) {
+        saveEndpoint();
+        const endpoint = getEndpoint();
+        const trimmed = String(text || '').trim();
+        const now = Date.now();
+
+        if (!endpoint) {
+          setStatus('Apps ScriptのウェブアプリURLを貼り付けてください。', 'error');
+          return;
+        }
+
+        if (!trimmed) {
+          setStatus('記録する文字列がありません。', 'error');
+          return;
+        }
+
+        if (trimmed === lastText && now - lastSentAt < 3000) {
+          return;
+        }
+
+        lastText = trimmed;
+        lastSentAt = now;
+        setStatus('スプレッドシートに記録しています...', '');
+        startButton.disabled = true;
+        sendManualButton.disabled = true;
+
+        const url = new URL(endpoint);
+        url.searchParams.set('api', 'append');
+        url.searchParams.set('text', trimmed);
+        url.searchParams.set('device', navigator.userAgent);
+        url.searchParams.set('t', String(now));
+
+        const frame = document.createElement('iframe');
+        frame.hidden = true;
+        frame.src = url.toString();
+        frame.onload = () => {
+          setStatus('送信しました。スプレッドシートを確認してください。', 'ok');
+          manualText.value = '';
+          startButton.disabled = isCameraRunning;
+          sendManualButton.disabled = false;
+          setTimeout(() => frame.remove(), 1000);
+        };
+        frame.onerror = () => {
+          setStatus('送信できませんでした。ウェブアプリURLを確認してください。', 'error');
+          startButton.disabled = isCameraRunning;
+          sendManualButton.disabled = false;
+          frame.remove();
+        };
+        document.body.appendChild(frame);
+      }
+
+      async function scanSelectedImage(event) {
+        const file = event.target.files && event.target.files[0];
+        if (!file) {
+          return;
+        }
+
+        setStatus('画像からQRコードを読み取っています...', '');
+        try {
+          const decodedText = await qrReader.scanFile(file, true);
+          saveQrText(decodedText);
+        } catch (error) {
+          setStatus('画像からQRコードを読み取れませんでした。QRコードが大きく写るように撮影してください。', 'error');
+        } finally {
+          imageInput.value = '';
+        }
+      }
+
+      function saveEndpoint() {
+        const endpoint = getEndpoint();
+        if (endpoint) {
+          localStorage.setItem(ENDPOINT_KEY, endpoint);
+        }
+      }
+
+      function getEndpoint() {
+        return endpointInput.value.trim();
+      }
+
+      function setStatus(message, type) {
+        statusEl.textContent = message;
+        statusEl.className = `status ${type || ''}`;
+      }
+
+      function cameraErrorMessage(error) {
+        const message = String(error && (error.name || error.message || error));
+        if (message.includes('NotAllowedError') || message.includes('Permission denied')) {
+          return 'カメラの使用が許可されていません。Chromeまたは端末のカメラ設定を確認してください。';
+        }
+        if (message.includes('NotFoundError') || message.includes('Requested device not found')) {
+          return '利用できるカメラが見つかりませんでした。端末のカメラ設定を確認してください。';
+        }
+        return `カメラを開始できませんでした: ${error}`;
+      }
+    </script>
+  </body>
+</html>
